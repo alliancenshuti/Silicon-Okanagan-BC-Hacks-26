@@ -6,7 +6,7 @@ FSAE Electric endurance is 22 laps (about 21.8 km) on one 5.04 kWh pack, under t
 - the pack must keep at least 2% state of charge at the finish;
 - the terminal voltage must never drop below 392 V (2.80 V/cell), or the BMS opens the contactor and the car stops;
 - DC power must stay at or below 75 kW.
-
+7y
 Driven flat-out, the car needs more energy than the pack holds, and late in the race the voltage sags below the cutoff under load. Lifting off the throttle a short distance before braking zones saves energy for little time, because the car has to brake there anyway.
 
 ## The approach
