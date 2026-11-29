@@ -10,7 +10,7 @@ def solve_preset(name_or_dict, r_scale=1.0):
     B.P.update(preset)
     try:
         M = B.build_model(TRACK_CSV, BASELINE_CSV)
-        sol = B.solve(M, r_scale=r_scale)
+        sol = B.solve(M, r_scale=r_scale, cap_idx=[0])
         params = copy.deepcopy(B.P)
     finally:
         B.P.clear(); B.P.update(saved)
