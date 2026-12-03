@@ -2,3 +2,12 @@ __pycache__/
 *.pyc
 results/
 hardware/host_test/host_replay
+*.aux
+*.log
+*.out
+*.toc
+*.lof
+*.lot
+*.fls
+*.fdb_latexmk
+*.synctex.gz

@@ -1,0 +1,1337 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{mathtools}
+\usepackage{bm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{enumitem}
+\usepackage{siunitx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{caption}
+\newcommand{\kregz}{k_{\mathrm{reg},z}}
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!50!black,
+    urlcolor=blue!50!black,
+    citecolor=blue!50!black,
+    pdftitle={Bellman DP Lift-and-Coast Controller v3},
+    pdfauthor={FSAE Electric Endurance}
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small Bellman DP Lift-and-Coast Controller v3}
+\rhead{\small FSAE Electric Endurance}
+\cfoot{\thepage}
+ 
+\titleformat{\section}{\normalfont\Large\bfseries}{\thesection}{1em}{}
+\titleformat{\subsection}{\normalfont\large\bfseries}{\thesubsection}{1em}{}
+\titleformat{\subsubsection}{\normalfont\normalsize\bfseries}{\thesubsubsection}{1em}{}
+
+\newcommand{\Ebudget}{E_{\mathrm{budget}}}
+\newcommand{\Ebin}{\Delta E_{\mathrm{bin}}}
+\newcommand{\Vcut}{V_{\mathrm{cut}}}
+\newcommand{\Vplan}{V_{\mathrm{plan}}}
+\newcommand{\Vpred}{V_{\mathrm{pred}}}
+\newcommand{\Vmargin}{V_{\mathrm{margin}}}
+\newcommand{\kreg}{k_{\mathrm{reg}}}
+\newcommand{\kenergy}{k_{\mathrm{energy}}}
+\newcommand{\ktime}{k_{\mathrm{time}}}
+\newcommand{\kdtime}{k_{\mathrm{dtime}}}
+\newcommand{\soC}{\mathrm{SoC}}
+
+\title{%
+    \vspace{-2em}
+    \textbf{Bellman DP Lift-and-Coast Controller v3}\\[0.3em]
+    \large FSAE Electric Endurance --- Data-Calibrated Energy Management
+}
+\author{Version 3.0}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\noindent\textbf{Method:} Finite-horizon dynamic programming (Bellman recursion)\\
+\textbf{Application:} Formula SAE Electric endurance, 22 laps\\
+\textbf{Control decisions:} Lift duration + DC power cap at braking-zone decision points\\
+\textbf{Primary objective:} Minimize predicted race completion time while maintaining energy reserve and battery voltage constraints.
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{Overview}
+%=====================================================================
+
+The v3 solver is a data-calibrated energy-management optimizer for an electric Formula~SAE endurance race.
+
+The solver determines how much the driver should lift off the throttle before braking zones and whether the vehicle should operate under a lower DC power ceiling. It optimizes these decisions across the entire planned race, rather than applying a fixed lift duration at every braking zone.
+
+The optimization is formulated as a finite-horizon dynamic programming problem.
+
+At each decision point, the solver considers:
+\begin{itemize}[nosep]
+    \item the remaining usable battery energy;
+    \item the location of the vehicle within the race;
+    \item the available lift durations;
+    \item the available DC power caps;
+    \item the estimated time penalty of each action;
+    \item the estimated energy consumption of each action;
+    \item the battery voltage feasibility of the action.
+\end{itemize}
+
+The solver is built using logged track and vehicle data. It estimates the effect of lifting and power limiting, discretizes remaining energy, and recursively computes a minimum-time policy.
+
+\subsection{Optimization objective}
+
+The objective is to minimize total predicted race time:
+\begin{equation}
+\boxed{
+\min_{\pi}\sum_{k=0}^{K-1}\Delta t_k(a_k)+t_{\mathrm{tail}}
+}
+\end{equation}
+subject to
+\begin{equation}
+E_k \geq 0
+\end{equation}
+and the voltage feasibility constraints enforced by the solver.
+
+Here, \(\pi\) denotes the policy that maps the current decision index and remaining energy to a selected action.
+
+The energy reserve is incorporated into the definition of the usable energy budget. Consequently, the solver does not need to separately penalize crossing the reserve in its primary objective.
+
+%=====================================================================
+\section{Race representation and decision structure}
+%=====================================================================
+
+\subsection{Race horizon}
+
+The race is represented as a sequence of braking-zone decisions repeated over 22 laps.
+
+Let:
+\begin{itemize}[nosep]
+    \item \(N=22\): number of laps;
+    \item \(Z\): number of braking zones per lap after zone merging and filtering;
+    \item \(K=NZ\): total number of decision stages.
+\end{itemize}
+
+The global decision index is
+\begin{equation}
+\boxed{k=nZ+z}
+\end{equation}
+where \(n\in\{0,\ldots,N-1\}\) is the zero-indexed lap and \(z\in\{0,\ldots,Z-1\}\) is the zero-indexed braking zone.
+
+The zone index at a given decision stage is
+\begin{equation}
+\boxed{z(k)=k\bmod Z.}
+\end{equation}
+
+Each decision stage corresponds to a particular braking zone on a particular lap. The race is therefore represented as a finite sequence of discrete decisions
+\[
+0,1,2,\ldots,K-1.
+\]
+The solver evaluates decisions backward from the final decision stage to the beginning of the race.
+
+\subsection{Braking-zone extraction}
+
+The solver obtains braking zones from the track file using the \texttt{braking\_zone} field. The original binary braking-zone segments are processed as follows:
+\begin{enumerate}[nosep]
+    \item Identify contiguous braking-zone segments.
+    \item Merge segments separated by gaps of at most \SI{25}{m}.
+    \item Remove zones shorter than \SI{3}{m}.
+    \item Extract the beginning of each merged zone as the decision location.
+\end{enumerate}
+
+The resulting zones are represented as
+\[
+\mathcal Z=\{z_1,z_2,\ldots,z_Z\}.
+\]
+Each zone is associated with a braking-zone start position \(b_z\). The decision is associated with a braking point, but the lift action is applied before that braking point.
+
+\subsection{Race-data coordinate}
+
+The solver creates a global position coordinate across laps:
+\begin{equation}
+\boxed{x_{\mathrm{global}}=(nL)+x_{\mathrm{lap}}}
+\end{equation}
+where
+\begin{itemize}[nosep]
+    \item \(L\): estimated lap length in metres;
+    \item \(x_{\mathrm{lap}}\): position within the current lap;
+    \item \(n\): zero-indexed lap.
+\end{itemize}
+
+The lap length is estimated from the track data as
+\[
+L=\max(x_{\mathrm{lap}})+1.
+\]
+The global coordinate enables the solver to interpolate vehicle measurements across laps.
+
+%=====================================================================
+\section{State representation}
+%=====================================================================
+
+The dynamic programming state is the remaining usable battery energy:
+\begin{equation}
+\boxed{s_k=E_k.}
+\end{equation}
+The decision stage \(k\) implicitly represents the vehicle's position within the race. The state does not separately include speed, temperature, motor torque, or other vehicle conditions.
+
+\subsection{Energy state}
+
+\begin{equation}
+E_k=\text{remaining usable energy above the defined reserve}
+\end{equation}
+with units \(E_k\;[\mathrm{Wh}]\). The state represents the remaining energy budget available for the planned race, rather than total battery energy.
+
+The energy state is initialized from the usable-energy estimate:
+\[
+E_0=\Ebudget.
+\]
+In the implementation,
+\[
+\Ebudget=M["E2"].
+\]
+This value is estimated from the logged energy-consumption and SoC data.
+
+\subsection{Energy-state discretization}
+
+The continuous energy state is discretized into bins. The default bin width is
+\begin{equation}
+\boxed{\Ebin=0.25\;\mathrm{Wh}.}
+\end{equation}
+The discrete energy grid is
+\begin{equation}
+\boxed{E_i=i\Ebin}
+\end{equation}
+where
+\[
+i\in\{0,1,\ldots,n_b-1\}.
+\]
+The number of bins is
+\begin{equation}
+\boxed{
+n_b=\left\lfloor\frac{\Ebudget}{\Ebin}\right\rfloor+1.
+}
+\end{equation}
+In the implementation, the energy axis is constructed using
+\[
+E_{\mathrm{axis}}=\{0,\Ebin,2\Ebin,\ldots\}.
+\]
+The energy state is therefore represented computationally by an integer bin index rather than by a continuous Wh value.
+
+\subsection{State interpretation}
+
+At a given decision stage, \(J_k(E)\) represents the minimum predicted time required to complete the remaining race from decision stage \(k\), given \(E\)~Wh of usable energy remaining. The state is not a direct measurement of battery energy. It is an estimate derived from the calibrated energy-consumption model and the solver's accounting of energy used.
+
+%=====================================================================
+\section{Action space}
+%=====================================================================
+
+The action combines a lift duration and a DC power cap:
+\begin{equation}
+\boxed{a=(c,d)}
+\end{equation}
+where \(c\) is the selected DC power cap and \(d\) is the lift duration. The actions are discretized.
+
+\subsection{Lift duration}
+
+The available lift durations are
+\begin{equation}
+\boxed{\mathcal D=\{0,0.25,0.50,0.75,\ldots,2.00\}.}
+\end{equation}
+Thus, the solver considers nine lift-duration values. The maximum nominal duration is
+\[
+d_{\max}=2.0\;\mathrm{s}.
+\]
+A lift duration is applied during the period before the braking point of the current decision zone. The zero-duration action corresponds to no lift.
+
+\subsection{Power cap}
+
+The available DC power cap levels are
+\begin{equation}
+\boxed{\mathcal C=\{\infty,50,46,42,38,34,30,26\}\;\mathrm{kW}.}
+\end{equation}
+The power cap is applied to the logged power profile as a clipping operation. For a logged DC power measurement \(P_i\), the clipped power is
+\begin{equation}
+\boxed{P_i^{(c)}=\min(P_i,c)}
+\end{equation}
+where \(P_i\) is the original logged DC power and \(c\) is the selected DC power ceiling. The power removed by the cap is
+\begin{equation}
+\boxed{P_i^{\mathrm{excess}}=\max(P_i-c,0).}
+\end{equation}
+The cap is intended to reduce peak battery power demand. The cap level of \(\infty\) represents an uncapped baseline.
+
+\subsection{Combined action space}
+
+The solver enumerates all lift-duration and cap combinations:
+\begin{equation}
+\boxed{\mathcal A=\mathcal C\times\mathcal D.}
+\end{equation}
+The number of actions is
+\[
+|\mathcal A|=|\mathcal C|\,|\mathcal D|.
+\]
+With eight cap levels and nine lift-duration values:
+\begin{equation}
+\boxed{|\mathcal A|=8\times9=72.}
+\end{equation}
+Each action is represented internally by a single integer index:
+\begin{equation}
+\boxed{a=c_i\,n_J+j}
+\end{equation}
+where \(c_i\) is the zero-indexed power-cap index, \(j\) is the zero-indexed lift-duration index, and \(n_J=|\mathcal D|\) is the number of lift-duration options. The corresponding power cap and lift duration can be recovered from the action index.
+
+%=====================================================================
+\section{Data sources and calibration}
+%=====================================================================
+
+The solver uses two input files.
+
+\subsection{Track data}
+
+The track file provides the spatial information required to identify braking zones. The braking-zone locations are extracted from \texttt{lap\_distance\_m} and \texttt{braking\_zone}. The track file determines the spatial structure of the decision problem.
+
+\subsection{Vehicle-data file}
+
+The vehicle-data file supplies logged vehicle measurements used to estimate segment performance and energy consumption. The model uses fields including
+\begin{itemize}[nosep]
+    \item \texttt{lap}, \texttt{time\_s}, \texttt{lap\_distance\_m};
+    \item \texttt{speed\_kmh}, \texttt{dc\_power\_kw};
+    \item \texttt{cum\_energy\_kwh}, \texttt{soc\_pct};
+    \item \texttt{bus\_voltage\_v}, \texttt{bus\_current\_a}.
+\end{itemize}
+
+The solver converts speed to metres per second:
+\begin{equation}
+\boxed{v_{\mathrm{m/s}}=\frac{v_{\mathrm{km/h}}}{3.6}}
+\end{equation}
+and cumulative energy from kWh to Wh:
+\begin{equation}
+\boxed{E_{\mathrm{Wh}}=1000\,E_{\mathrm{kWh}}.}
+\end{equation}
+
+\subsection{Interpolation}
+
+The solver constructs global arrays across the available laps and sorts them by global track position. Measurements are interpolated using linear interpolation:
+\[
+\hat y(x)=\operatorname{interp}(x,\{x_i,y_i\}).
+\]
+This allows the solver to estimate time, speed, energy, and other quantities at the exact decision locations even when logged samples do not coincide with the braking-zone coordinates.
+
+\subsection{Calibration laps}
+
+The default calibration range is
+\begin{equation}
+\boxed{\mathcal L_{\mathrm{cal}}=\{1,2,\ldots,14\}.}
+\end{equation}
+The model averages segment quantities over the calibration laps that are available and valid for each zone. The calibration is therefore based on empirical vehicle performance, not on a complete first-principles simulation of the vehicle.
+
+%=====================================================================
+\section{Baseline segment model}
+%=====================================================================
+
+For each braking zone, the solver estimates a baseline segment time and energy consumption.
+
+\subsection{Baseline segment time}
+
+Let \(t_a\) and \(t_b\) be the interpolated times at the start and end of a segment:
+\begin{equation}
+\boxed{\Delta t_{\mathrm{base}}=t_b-t_a.}
+\end{equation}
+For a given zone \(z\), the solver averages the segment times over the calibration laps:
+\begin{equation}
+\boxed{
+\bar t_z=\frac{1}{N_z}\sum_{n\in\mathcal L_z}\Delta t_{n,z}
+}
+\end{equation}
+where \(\mathcal L_z\) is the set of calibration laps with usable observations for zone \(z\) and \(N_z=|\mathcal L_z|\).
+
+\subsection{Baseline energy}
+
+Using the cumulative logged energy measurement:
+\begin{equation}
+\boxed{
+\Delta E_{\mathrm{base}}=E_{\mathrm{cum}}(x_b)-E_{\mathrm{cum}}(x_a).
+}
+\end{equation}
+The baseline segment energy is averaged across the calibration laps:
+\begin{equation}
+\boxed{
+\bar E_z=\frac{1}{N_z}\sum_{n\in\mathcal L_z}\Delta E_{n,z}
+}
+\end{equation}
+with \(\bar E_z\;[\mathrm{Wh}]\). The baseline segment energy is used as the starting point for estimating the energy effect of the action.
+
+\subsection{Baseline peak power}
+
+For a segment, the peak logged power is
+\begin{equation}
+\boxed{P_{\mathrm{peak},z}=\max_{i\in z}P_i.}
+\end{equation}
+The solver uses the maximum observed peak across its calibration segment observations when constructing the zone-level peak-power estimate. This estimate is used in the voltage constraint.
+
+%=====================================================================
+\section{Lift-and-coast physics model}
+%=====================================================================
+
+The solver estimates the effect of lifting before the braking point using a simplified coast-down model.
+
+\subsection{Coast-down acceleration}
+
+During a lift action, the vehicle is modeled as decelerating under aerodynamic drag and rolling resistance. The longitudinal deceleration magnitude is
+\begin{equation}
+\boxed{
+a(v)=\frac{\tfrac12\rho C_dA\,v^2+C_{rr}mg}{m}
+}
+\end{equation}
+where the variables are defined in Table~\ref{tab:coast}.
+
+\begin{table}[h]
+\centering
+\caption{Coast-down model parameters.}
+\label{tab:coast}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Variable & Definition & Unit \\
+\midrule
+\(a(v)\) & Deceleration magnitude during coast & \si{m/s^2} \\
+\(\rho\) & Air density & \si{kg/m^3} \\
+\(C_dA\) & Drag coefficient \(\times\) frontal area & \si{m^2} \\
+\(C_{rr}\) & Rolling-resistance coefficient & --- \\
+\(m\) & Vehicle mass & \si{kg} \\
+\(g\) & Gravitational acceleration & \si{m/s^2} \\
+\(v\) & Vehicle speed & \si{m/s} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Default parameters:
+\[
+m=300\;\mathrm{kg},\quad
+\rho=1.2\;\mathrm{kg/m^3},\quad
+C_dA=1.1\;\mathrm{m^2},\quad
+C_{rr}=0.018,\quad
+g=9.81\;\mathrm{m/s^2}.
+\]
+
+\subsection{Numerical integration}
+
+The coast-down model integrates the speed and distance over a selected lift duration. The duration \(d\) is divided into \(n=60\) integration steps:
+\begin{equation}
+\boxed{h=\frac{d}{n}.}
+\end{equation}
+At each step:
+\begin{equation}
+\boxed{v_{i+1}=\max\!\bigl(v_i-a(v_i)h,\;1\bigr)}
+\end{equation}
+and distance is accumulated as
+\begin{equation}
+\boxed{s_{i+1}=s_i+v_i h.}
+\end{equation}
+The resulting outputs are
+\begin{equation}
+\boxed{v_{\mathrm{end}}=v_n}
+\qquad\text{and}\qquad
+\boxed{s_{\mathrm{coast}}=s_n}
+\end{equation}
+where \(v_{\mathrm{end}}\) is the predicted speed after the lift and \(s_{\mathrm{coast}}\) is the estimated distance covered during the coast. The model uses a lower speed bound of \SI{1}{m/s} during integration.
+
+\subsection{Lift-action location}
+
+The lift is applied during the period preceding the braking point. The solver estimates the initial speed for the coast from the logged data, interpolating speed at the point corresponding to the selected lift duration before the braking point. The lift action is therefore associated with a particular braking-zone approach rather than with an arbitrary interval within the race.
+
+\subsection{Lift distance}
+
+The solver estimates the distance covered during the lift, \(s_{\mathrm{coast}}(d)\). The logged braking-zone approach distance corresponding to the selected lift is \(s_{\mathrm{available}}(d)\). The residual distance is
+\begin{equation}
+\boxed{
+s_{\mathrm{deficit}}=\max\!\bigl(s_{\mathrm{available}}-s_{\mathrm{coast}},\,0\bigr).
+}
+\end{equation}
+This residual distance is used to estimate the time penalty associated with the lift.
+
+\subsection{Lift time penalty}
+
+The additional time attributable to the lift is approximated as
+\begin{equation}
+\boxed{
+\Delta t_{\mathrm{lift}}=\ktime\,\frac{s_{\mathrm{deficit}}}{\tfrac12\bigl(v_{\mathrm{start}}+v_{\mathrm{end}}\bigr)}
+}
+\end{equation}
+where \(\ktime\) is the lift-time scaling parameter, \(v_{\mathrm{start}}\) is the speed at the beginning of the modeled lift, and \(v_{\mathrm{end}}\) is the speed at the end of the modeled lift. Default:
+\[
+\ktime=1.0.
+\]
+This is a simplified time-penalty approximation. It does not explicitly simulate the subsequent driver acceleration trajectory or a full vehicle longitudinal dynamics model.
+
+%=====================================================================
+\section{Power-cap model}
+%=====================================================================
+
+Power limiting is modeled by clipping logged DC power above the selected ceiling.
+
+\subsection{Excess power}
+
+\begin{equation}
+\boxed{P_{\mathrm{excess}}=\max(P-c,0).}
+\end{equation}
+The excess-power profile is used to estimate the performance penalty of operating below the logged baseline power.
+
+\subsection{Estimated speed loss}
+
+The code estimates the speed loss associated with excess power using a simplified incremental relation. For each sample:
+\begin{equation}
+\boxed{
+\Delta v_{i+1}=\max\!\left(
+\Delta v_i-\frac{\eta_{\mathrm{drive}}\,P_{\mathrm{excess},i}\,1000}{m\,v_i}\Delta t,\;
+-\tfrac12 v_i
+\right)
+}
+\end{equation}
+where
+\begin{itemize}[nosep]
+    \item \(\eta_{\mathrm{drive}}\): drive-efficiency scaling factor;
+    \item \(P_{\mathrm{excess},i}\): excess DC power in kW;
+    \item \(m\): vehicle mass;
+    \item \(v_i\): logged speed in m/s;
+    \item \(\Delta t\): sample interval;
+    \item \(\Delta v_i\): estimated cumulative speed deviation.
+\end{itemize}
+The implementation uses \(\eta_{\mathrm{drive}}=0.9\) and \(\Delta t=0.1\;\mathrm{s}\).
+
+The power-cap time penalty is calculated by accumulating the estimated effect of this speed deviation:
+\begin{equation}
+\boxed{
+\Delta t_{\mathrm{cap}}=\sum_i\Delta t\left(\frac{v_i}{v_i+\Delta v_i}-1\right).
+}
+\end{equation}
+This is averaged across calibration observations for the zone.
+
+\subsection{Power-cap energy reduction}
+
+The power removed by the cap is
+\begin{equation}
+\boxed{
+\Delta E_{\mathrm{cap}}=\frac{\sum_i P_{\mathrm{excess},i}\,\Delta t}{3.6}
+}
+\end{equation}
+when \(P_{\mathrm{excess}}\) is measured in kW, \(\Delta t\) is in seconds, and the result is expressed in Wh. The cap-energy estimate is averaged across calibration observations.
+
+\subsection{Cap-adjusted segment time}
+
+The modeled segment time under a power cap is
+\begin{equation}
+\boxed{
+\Delta t_{\mathrm{segment}}=\bar t_z+\kdtime\,\Delta t_{\mathrm{cap}}+\Delta t_{\mathrm{lift}}
+}
+\end{equation}
+where
+\begin{itemize}[nosep]
+    \item \(\bar t_z\): baseline segment time;
+    \item \(\kdtime\): power-cap time-penalty scaling parameter;
+    \item \(\Delta t_{\mathrm{cap}}\): estimated power-cap time penalty;
+    \item \(\Delta t_{\mathrm{lift}}\): estimated lift time penalty.
+\end{itemize}
+Default:
+\[
+\kdtime=1.0.
+\]
+
+%=====================================================================
+\section{Energy model for combined actions}
+%=====================================================================
+
+The action energy estimate combines baseline energy, power-cap savings, lift savings, and a regenerative-braking adjustment.
+
+\subsection{Lift energy savings}
+
+For a lift action of duration \(d\), the solver estimates the energy that would otherwise have been consumed during the lift window. The logged DC power in that window is clipped at the selected power cap:
+\begin{equation}
+\boxed{P_i^{(c)}=\min(P_i,c).}
+\end{equation}
+The lift energy estimate is
+\begin{equation}
+\boxed{
+\Delta E_{\mathrm{lift}}=\kenergy\,\frac{\sum_i P_i^{(c)}\Delta t}{3.6}.
+}
+\end{equation}
+The solver averages this quantity across calibration laps. Default:
+\[
+\kenergy=1.0.
+\]
+This estimate represents avoided energy draw during the modeled lift interval.
+
+\subsection{Cap energy savings}
+
+The cap energy savings are
+\begin{equation}
+\boxed{
+\Delta E_{\mathrm{cap}}=\frac{\sum_i\max(P_i-c,0)\Delta t}{3.6}.
+}
+\end{equation}
+This is the energy associated with the power removed by the cap.
+
+\subsection{Regenerative-braking adjustment}
+
+The solver estimates the potential regenerative energy forgone when the vehicle reaches the braking zone at a lower speed. It calculates a zone-specific regenerative-energy coefficient \(\kregz\) from the logged negative-power observations:
+\begin{equation}
+\boxed{
+\kregz=\frac{-\sum_i\min(P_i,0)\Delta t/3.6}{\max(v_0^2-v_1^2,\,1)}
+}
+\end{equation}
+where
+\begin{itemize}[nosep]
+    \item \(P_i\): logged DC power, including negative power;
+    \item \(v_0\): speed at the beginning of the braking-zone interval;
+    \item \(v_1\): speed at the end of the interval;
+    \item \(\Delta t\): sample interval.
+\end{itemize}
+
+The solver estimates a final speed after applying the lift and cap adjustments:
+\begin{equation}
+\boxed{
+v_{\mathrm{fin}}=\max\!\bigl(v_{\mathrm{end}}+\Delta v_{\mathrm{cap}},\,1\bigr).
+}
+\end{equation}
+The regenerative-energy adjustment is
+\begin{equation}
+\boxed{
+\Delta E_{\mathrm{regen}}=\kregz\,\max\!\bigl(v_{\mathrm{brake}}^2-v_{\mathrm{fin}}^2,\,0\bigr).
+}
+\end{equation}
+This adjustment is applied when the action includes a lift or the power-cap model predicts a speed loss. The adjustment increases modeled energy consumption to account for potentially reduced regenerative braking.
+
+\subsection{Net action energy}
+
+The modeled net energy consumption of the combined action is
+\begin{equation}
+\boxed{
+\Delta E_{\mathrm{action}}=\max\!\Bigl(
+\bar E_z-\Delta E_{\mathrm{cap}}-\Delta E_{\mathrm{lift}}+\Delta E_{\mathrm{regen}},\,0
+\Bigr).
+}
+\end{equation}
+The action energy is therefore constrained to be nonnegative. This quantity is stored in the action table for each zone and action combination.
+
+%=====================================================================
+\section{Action feasibility restrictions}
+%=====================================================================
+
+Not every lift duration is valid at every braking-zone approach.
+
+\subsection{Maximum lift duration relative to segment time}
+
+The code requires
+\begin{equation}
+\boxed{d\leq0.8\,t_{\mathrm{free},z}}
+\end{equation}
+where \(t_{\mathrm{free},z}\) is an estimated available time interval associated with the approach to the braking zone. The maximum lift fraction is
+\[
+f_{\mathrm{lift,max}}=0.8.
+\]
+
+\subsection{Maximum lift distance}
+
+The code also imposes
+\begin{equation}
+\boxed{s_{\mathrm{available}}\leq85\;\mathrm{m}.}
+\end{equation}
+This is implemented using the estimated distance associated with the lift action. The purpose of this constraint is to limit lift actions to the intended approach window.
+
+\subsection{Infeasible action penalty}
+
+Actions violating the duration or distance restrictions are assigned
+\begin{equation}
+\boxed{\Delta t=10^6}
+\qquad\text{and}\qquad
+\boxed{\Delta E=10^6.}
+\end{equation}
+The large penalty effectively removes the action from consideration during normal optimization.
+
+%=====================================================================
+\section{Battery-energy reserve}
+%=====================================================================
+
+\subsection{Reserve definition}
+
+The solver operates using a usable energy budget defined relative to a reserve SoC. The code parameter is
+\begin{equation}
+\boxed{\texttt{soc\_reserve}=4.6.}
+\end{equation}
+This is the reserve used when estimating the energy budget in the supplied v3 code. The separate race feasibility gate is
+\begin{equation}
+\boxed{\texttt{soc\_gate}=2.0\%.}
+\end{equation}
+
+The implementation therefore has two reserve-related settings that must not be confused (Table~\ref{tab:reserve}).
+
+\begin{table}[h]
+\centering
+\caption{Reserve-related parameters.}
+\label{tab:reserve}
+\begin{tabular}{@{}lcl@{}}
+\toprule
+Parameter & Value & Role \\
+\midrule
+\texttt{soc\_reserve} & 4.6\% & SoC used to estimate the energy budget \\
+\texttt{soc\_gate}    & 2.0\% & End-of-race feasibility check \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\textbf{Important implementation note.} The supplied code uses 4.6\% in its energy-budget calibration, although several comments and printed descriptions refer to a 2\% reserve. This discrepancy must be resolved before treating the energy budget as a verified 2\% reserve budget.
+
+\subsection{Energy-to-SoC mapping}
+
+The solver constructs a monotonic energy-consumption and SoC relationship. It uses \(E_{\mathrm{cum}}\) and \(\soC\) from the logged dataset. The cumulative energy is monotonically increasing:
+\begin{equation}
+\boxed{E_{\mathrm{cum}}^{*}=\operatorname{cummax}(E_{\mathrm{cum}})}
+\end{equation}
+and the SoC is monotonically decreasing:
+\begin{equation}
+\boxed{\soC^{*}=\operatorname{cummin}(\soC).}
+\end{equation}
+The data is then used to interpolate an energy-consumption value corresponding to the configured reserve SoC.
+
+\subsection{Usable-energy budget}
+
+The energy-budget estimate is
+\begin{equation}
+\boxed{
+\Ebudget=\operatorname{interp}\!\bigl(\soC_{\mathrm{reserve}},\,\soC^{*},\,E_{\mathrm{cum}}^{*}\bigr).
+}
+\end{equation}
+The code stores this quantity as \texttt{E2}. The energy state is subsequently measured relative to this budget.
+
+\subsection{SoC corresponding to the energy state}
+
+The remaining energy state is converted into an implied SoC using
+\begin{equation}
+\boxed{
+\soC(E)=\operatorname{interp}\!\bigl(\Ebudget-E,\,E_{\mathrm{cum}}^{*},\,\soC^{*}\bigr).
+}
+\end{equation}
+This mapping is used to evaluate battery voltage at a given remaining energy state.
+
+%=====================================================================
+\section{Battery voltage model}
+%=====================================================================
+
+The solver imposes a voltage constraint to avoid operating at a predicted voltage below its cutoff threshold.
+
+\subsection{Equivalent circuit}
+
+The battery pack is modeled using an open-circuit voltage and a lumped internal resistance:
+\begin{equation}
+\boxed{V=OCV(\soC)-RI}
+\end{equation}
+where the variables are defined in Table~\ref{tab:ecm}.
+
+\begin{table}[h]
+\centering
+\caption{Equivalent-circuit variables.}
+\label{tab:ecm}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Variable & Definition & Unit \\
+\midrule
+\(V\) & Predicted terminal voltage & V \\
+\(OCV\) & Estimated open-circuit voltage & V \\
+\(R\) & Estimated pack internal resistance & \(\Omega\) \\
+\(I\) & Battery current & A \\
+\(\soC\) & State of charge & \% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Power relationship}
+
+For a specified power demand,
+\begin{equation}
+\boxed{P=VI.}
+\end{equation}
+Therefore,
+\[
+I=\frac{P}{V}.
+\]
+Substituting into the voltage equation,
+\[
+V=OCV-\frac{RP}{V}.
+\]
+Multiplying by \(V\),
+\begin{equation}
+V^2-OCV\cdot V+RP=0.
+\end{equation}
+This is a quadratic equation in terminal voltage.
+
+\subsection{Voltage solution}
+
+The solutions are
+\[
+V=\frac{OCV\pm\sqrt{OCV^2-4RP}}{2}.
+\]
+The solver selects the higher-voltage solution:
+\begin{equation}
+\boxed{
+\Vpred=\frac{OCV+\sqrt{OCV^2-4RP}}{2}.
+}
+\end{equation}
+The discriminant is
+\begin{equation}
+\boxed{D=OCV^2-4RP.}
+\end{equation}
+If \(D<0\), the model treats the voltage solution as infeasible and returns zero voltage.
+
+\subsection{Power units}
+
+The solver converts power from kW to W when evaluating the quadratic:
+\begin{equation}
+\boxed{P_{\mathrm{W}}=1000P_{\mathrm{kW}}.}
+\end{equation}
+Therefore,
+\begin{equation}
+\boxed{
+\Vpred=\frac{OCV+\sqrt{OCV^2-4R(1000P_{\mathrm{kW}})}}{2}.
+}
+\end{equation}
+
+\subsection{OCV model}
+
+The solver fits a polynomial relationship between SoC and voltage using valid logged observations. The model uses a third-order polynomial basis in SoC:
+\begin{equation}
+\boxed{OCV(\soC)=\beta_2\soC^2+\beta_1\soC+\beta_0.}
+\end{equation}
+The coefficients are estimated through least squares using the selected training samples. The fitted polynomial is used to estimate OCV for the voltage feasibility calculation.
+
+For SoC above 35\%, the solver clamps the input to 35\%:
+\begin{equation}
+\boxed{OCV(\soC)=OCV\!\bigl(\min(\soC,35)\bigr).}
+\end{equation}
+The implementation therefore does not extrapolate its fitted polynomial beyond 35\% SoC.
+
+\subsection{Internal-resistance estimation}
+
+The fitted regression includes a current term:
+\begin{equation}
+\boxed{
+V_{\mathrm{bus}}=\beta_2\soC^2+\beta_1\soC+\beta_0+\beta_I I.
+}
+\end{equation}
+The internal resistance is extracted as
+\begin{equation}
+\boxed{R=-\beta_I.}
+\end{equation}
+This is a fitted lumped resistance estimate, rather than a direct electrochemical measurement.
+
+\subsection{Voltage fitting data}
+
+The supplied implementation uses samples satisfying
+\[
+V_{\mathrm{bus}}>\Vcut+0.5
+\qquad\text{and}\qquad
+\soC<35.
+\]
+The fitting threshold is
+\[
+\Vcut=392\;\mathrm{V}.
+\]
+The fitted model is used to predict voltage under different energy states and power-cap actions.
+
+%=====================================================================
+\section{Voltage constraints during optimization}
+%=====================================================================
+
+\subsection{Voltage cutoff}
+
+The nominal voltage cutoff is
+\begin{equation}
+\boxed{\Vcut=392\;\mathrm{V}.}
+\end{equation}
+
+\subsection{Planning safety margin}
+
+The solver adds a planning margin:
+\begin{equation}
+\boxed{\Vmargin=8\;\mathrm{V}.}
+\end{equation}
+The default planning threshold is therefore
+\begin{equation}
+\boxed{\Vplan=392+8=400\;\mathrm{V}.}
+\end{equation}
+The solver masks actions that violate this planning threshold. The \SI{400}{V} threshold is a planning constraint, not the actual race cutoff.
+
+\subsection{High-voltage guard}
+
+The code also defines
+\begin{equation}
+\boxed{V_{\mathrm{guard,hi}}=405\;\mathrm{V}}
+\qquad\text{and}\qquad
+\boxed{V_{\mathrm{guard,lo}}=400\;\mathrm{V}.}
+\end{equation}
+These values appear in the parameter dictionary. However, the supplied solver does not actively use these guard parameters in the voltage-mask calculations. The actual planning voltage mask uses the cutoff plus the configurable margin. Consequently, the implemented nominal mask is \SI{400}{V}, not a hysteretic \SI{400}{V}--\SI{405}{V} control band.
+
+\subsection{Power limit in voltage calculations}
+
+The voltage calculation uses the minimum of the selected cap and the maximum allowed DC power:
+\begin{equation}
+\boxed{P_{\mathrm{voltage}}=\min(c,\,75\;\mathrm{kW}).}
+\end{equation}
+The default maximum power is \(P_{\max}=75\;\mathrm{kW}\). The voltage feasibility calculation therefore does not evaluate arbitrarily high power demands.
+
+\subsection{Voltage feasibility mask}
+
+For an energy state \(E\), a power cap \(c\), and a predicted SoC,
+\begin{equation}
+\boxed{
+\mathcal V(E,c)=
+\begin{cases}
+1, & \Vpred(E,c)\geq400\;\mathrm{V},\\
+0, & \Vpred(E,c)<400\;\mathrm{V}.
+\end{cases}
+}
+\end{equation}
+This is the default voltage-feasibility test. The voltage mask is evaluated at the beginning and the predicted end of the segment.
+
+\subsection{Start- and end-state voltage checks}
+
+The solver requires voltage feasibility at both \(E_{\mathrm{start}}\) and
+\[
+E_{\mathrm{end}}=E_{\mathrm{start}}-\Delta E_{\mathrm{action}}.
+\]
+The voltage mask is evaluated using the energy state at the beginning of the decision stage and the discretized predicted remaining energy after the action. This is intended to prevent a selected action from entering or ending a segment in a state that violates the planning voltage threshold.
+
+%=====================================================================
+\section{Bellman dynamic programming formulation}
+%=====================================================================
+
+\subsection{Value function}
+
+The value function is
+\begin{equation}
+\boxed{J_k(E)=\text{minimum remaining predicted race time}}
+\end{equation}
+given decision stage \(k\) and remaining usable energy \(E\).
+
+\subsection{Terminal condition}
+
+At the final decision stage, the solver must complete the remaining race segment after the final braking-zone decision. This segment is represented by the terminal tail. The terminal energy requirement is
+\[
+E\geq\Delta E_{\mathrm{tail}}.
+\]
+The terminal voltage requirement is also evaluated. The terminal value function is
+\begin{equation}
+\boxed{
+J_{\mathrm{tail}}(E)=
+\begin{cases}
+t_{\mathrm{tail}}, & \text{if terminal energy and voltage constraints are satisfied},\\
+\infty, & \text{otherwise}.
+\end{cases}
+}
+\end{equation}
+The tail is the remaining race segment after the final decision point on lap~22.
+
+\subsection{Bellman recursion}
+
+The recursive optimization is
+\begin{equation}
+\boxed{
+J_k(E)=\min_{a\in\mathcal A}\Bigl[\Delta t_k(a)+J_{k+1}\bigl(E-\Delta E_k(a)\bigr)\Bigr]
+}
+\end{equation}
+subject to
+\[
+E-\Delta E_k(a)\geq0
+\]
+and the voltage feasibility constraints. More explicitly,
+\begin{equation}
+\boxed{
+\begin{aligned}
+J_k(E)=\min_{a\in\mathcal A}\quad & \Delta t_k(a)+J_{k+1}(E')\\
+\text{subject to}\quad & E'=E-\Delta E_k(a),\\
+& E'\geq0,\\
+& V_k(E,a)\geq \Vplan,\\
+& V_{k+1}(E',a)\geq \Vplan,\\
+& a\text{ satisfies action restrictions.}
+\end{aligned}
+}
+\end{equation}
+The voltage constraints are enforced using the solver's discrete masks.
+
+\subsection{Backward recursion}
+
+The solver begins at the final decision stage and moves backward:
+\begin{equation}
+\boxed{k=K-1,K-2,\ldots,0.}
+\end{equation}
+For each stage, it evaluates the available actions at each energy bin. The action with the lowest feasible total cost is selected.
+
+\subsection{Policy extraction}
+
+The optimal action is stored as
+\begin{equation}
+\boxed{
+\pi_k(E)=\arg\min_{a\in\mathcal A}\Bigl[\Delta t_k(a)+J_{k+1}(E')\Bigr].
+}
+\end{equation}
+The solver stores the action index in the policy array. The policy is therefore a two-dimensional lookup table
+\begin{equation}
+\boxed{\pi[k,i]}
+\end{equation}
+where \(k\) is the global race decision stage and \(i\) is the remaining-energy bin.
+
+\subsection{Forward execution}
+
+During forward simulation, the current remaining energy is converted into an energy-bin index:
+\begin{equation}
+\boxed{i=\left\lfloor\frac{E}{\Ebin}\right\rfloor.}
+\end{equation}
+The action is selected from the stored policy:
+\begin{equation}
+\boxed{a_k=\pi[k,i].}
+\end{equation}
+The action is then applied to the forward rollout model. The remaining energy is updated:
+\begin{equation}
+\boxed{E_{k+1}=E_k-\Delta E_k(a_k)}
+\end{equation}
+and time is updated:
+\begin{equation}
+\boxed{t_{k+1}=t_k+\Delta t_k(a_k).}
+\end{equation}
+This process continues until all decision stages have been executed.
+
+%=====================================================================
+\section{Conservative energy discretization}
+%=====================================================================
+
+\subsection{Energy inflation}
+
+The solver inflates modeled energy consumption before discretization. The default inflation factor is
+\begin{equation}
+\boxed{\epsilon_E=0.03.}
+\end{equation}
+This represents a 3\% energy-consumption inflation in the planning model. The inflated energy consumption is
+\begin{equation}
+\boxed{\Delta E_{\mathrm{inflated}}=\Delta E_{\mathrm{action}}(1+\epsilon_E).}
+\end{equation}
+
+\subsection{Conservative binning}
+
+The inflated energy consumption is converted into bins using ceiling rounding:
+\begin{equation}
+\boxed{
+b_E=\left\lceil\frac{\Delta E_{\mathrm{action}}(1+\epsilon_E)}{\Ebin}\right\rceil.
+}
+\end{equation}
+The code includes a small numerical adjustment:
+\begin{equation}
+\boxed{
+b_E=\left\lceil\frac{\Delta E_{\mathrm{action}}(1+\epsilon_E)}{\Ebin}-10^{-9}\right\rceil.
+}
+\end{equation}
+This prevents small floating-point errors near exact bin boundaries from unnecessarily rounding a value upward.
+
+\subsection{Why ceiling rounding is used}
+
+The energy consumption is rounded upward rather than downward. This means the DP assumes an action consumes at least its modeled energy cost after inflation and binning. The resulting transition is
+\begin{equation}
+\boxed{i_{\mathrm{next}}=i-b_E.}
+\end{equation}
+The action becomes infeasible when
+\begin{equation}
+\boxed{i-b_E<0.}
+\end{equation}
+This conservative discretization helps prevent the optimizer from exploiting fractional energy-bin artifacts.
+
+%=====================================================================
+\section{Fallback policy}
+%=====================================================================
+
+The solver includes a fallback action when no feasible action is found for a state. The fallback is selected from the valid action set according to
+\begin{equation}
+\boxed{
+a_{\mathrm{safe}}=\arg\min_{a}\bigl(\Delta E_k(a),\,P_{\mathrm{peak},k}(a)\bigr).
+}
+\end{equation}
+The selection prioritizes
+\begin{enumerate}[nosep]
+    \item lowest modeled energy consumption;
+    \item lowest modeled peak power.
+\end{enumerate}
+The fallback action is used when the Bellman optimization finds no finite feasible value for a state. This mechanism prevents the policy array from remaining without an action.
+
+\medskip
+\noindent\textbf{Important.} The fallback does not guarantee that the state is actually feasible. It is an emergency policy-selection mechanism, not a proof that the vehicle can finish the race from an energy- or voltage-infeasible state.
+
+%=====================================================================
+\section{Forward simulation and policy evaluation}
+%=====================================================================
+
+The solver evaluates the selected policy using a forward rollout.
+
+\subsection{Initial energy}
+
+The default rollout begins with
+\begin{equation}
+\boxed{E_0=\Ebudget.}
+\end{equation}
+An optional aggressive-start stress test reduces initial energy:
+\begin{equation}
+\boxed{E_0=\Ebudget\,(1-f_{\mathrm{pre}})}
+\end{equation}
+where \(f_{\mathrm{pre}}\) is the fraction of usable energy consumed before the rollout begins. For example, \(f_{\mathrm{pre}}=0.03\) represents a 3\% reduction in initial usable energy.
+
+\subsection{Time accumulation}
+
+For each decision,
+\begin{equation}
+\boxed{t\leftarrow t+\Delta t_k(a_k).}
+\end{equation}
+
+\subsection{Energy accumulation}
+
+For each decision,
+\begin{equation}
+\boxed{E\leftarrow E-\Delta E_k(a_k).}
+\end{equation}
+
+\subsection{Voltage evaluation}
+
+The solver estimates voltage at the end of each decision segment using the implied SoC, the selected power cap, the fitted OCV model, and the fitted internal resistance. The minimum predicted voltage is recorded.
+
+\subsection{Tail execution}
+
+After all decision stages,
+\begin{equation}
+\boxed{E_{\mathrm{final}}=E-\Delta E_{\mathrm{tail}}}
+\qquad\text{and}\qquad
+\boxed{t_{\mathrm{final}}=t+t_{\mathrm{tail}}.}
+\end{equation}
+The tail is included in the race completion time and energy accounting.
+
+\subsection{Feasibility}
+
+The rollout is considered feasible when
+\begin{equation}
+\boxed{\soC_{\mathrm{end}}\geq2.0\%}
+\qquad\text{and}\qquad
+\boxed{V_{\min}\geq392\;\mathrm{V}.}
+\end{equation}
+The rollout uses the actual \SI{392}{V} cutoff for its feasibility flag, while the planning DP ordinarily uses the higher \SI{400}{V} planning threshold. This distinction allows the rollout to report whether the simulated race remains above the nominal cutoff.
+
+%=====================================================================
+\section{Benchmark strategies}
+%=====================================================================
+
+The solver compares the dynamic programming policy with several alternative strategies.
+
+\subsection{Flat-out baseline}
+
+The flat-out baseline uses
+\begin{equation}
+\boxed{d=0,\qquad c=\infty.}
+\end{equation}
+It applies no lift and no power cap. This provides a reference for the unmanaged energy consumption and predicted race time.
+
+\subsection{Uniform static lift}
+
+The static-lift benchmark selects a single lift duration \(d^*\) and repeats it across all braking zones. The candidate lift duration is evaluated through forward simulation. The best feasible static duration is selected according to race time. This is a fixed-action benchmark, not a dynamic policy.
+
+\subsection{Lift-only Bellman DP}
+
+The lift-only DP restricts the action set to
+\begin{equation}
+\boxed{c=\infty.}
+\end{equation}
+The optimizer still adapts lift duration based on decision stage and remaining energy. This isolates the effect of dynamic lift control without power-cap decisions.
+
+\subsection{Lift-and-cap Bellman DP}
+
+The full DP uses
+\begin{equation}
+\boxed{a=(c,d)}
+\end{equation}
+and optimizes lift duration and DC power cap jointly. This is the principal v3 strategy.
+
+\subsection{Energy-only DP}
+
+The energy-only DP removes the voltage feasibility masks and disables energy inflation. It retains the energy-state optimization and action-cost model. This is intended to provide a comparison against the voltage-constrained, conservative DP. It is not a rigorous mathematical lower bound unless the underlying transition and cost models are otherwise consistent and the relaxed problem is properly defined.
+
+\subsection{Best repeating pattern}
+
+The repeating-pattern benchmark finds a per-zone action pattern
+\begin{equation}
+\boxed{\mathbf a=(a_1,a_2,\ldots,a_Z)}
+\end{equation}
+and repeats it identically on every lap. The pattern is selected through a one-lap energy-budget optimization and then evaluated through the full forward rollout. This provides a benchmark for a static per-zone pattern without the energy-state adaptation of the full race DP. The lift-only version restricts the repeating pattern to uncapped actions.
+
+%=====================================================================
+\section{Robustness and stress tests}
+%=====================================================================
+
+The supplied v3 implementation evaluates several stress scenarios.
+
+\subsection{Aggressive-start energy stress}
+
+The rollout begins with less energy than the nominal initial condition:
+\begin{equation}
+\boxed{E_0=\Ebudget\,(1-f_{\mathrm{pre}}).}
+\end{equation}
+The default stress scenario is \(f_{\mathrm{pre}}=0.03\). This tests how the policy performs when the race begins with an energy deficit relative to the planning assumption.
+
+\subsection{Energy-consumption noise}
+
+The forward rollout optionally perturbs action energy:
+\begin{equation}
+\boxed{\Delta E_{\mathrm{actual}}=\Delta E_{\mathrm{model}}\,(1+\eta)}
+\end{equation}
+where
+\[
+\eta\sim\mathcal N(0,\sigma^2).
+\]
+The default noise level for the stress test is
+\[
+\sigma=0.05.
+\]
+The model therefore applies a normally distributed 5\% energy perturbation to each action's predicted energy consumption. The noise is generated using a seeded random-number generator for reproducibility.
+
+\subsection{Resistance stress}
+
+The solver evaluates a scenario where the actual resistance is increased relative to the nominal fitted resistance:
+\begin{equation}
+\boxed{R_{\mathrm{actual}}=r_{\mathrm{true}}\,R_{\mathrm{model}}.}
+\end{equation}
+The default stress factor is \(r_{\mathrm{true}}=1.5\). The nominal policy is evaluated under this increased resistance. A second policy is solved using the increased resistance assumption and evaluated under the same stressed resistance. This comparison tests the effect of planning under a more conservative resistance model.
+
+\subsection{Monte Carlo evaluation}
+
+The solver runs 50 simulations using different random seeds. Each rollout uses the 5\% energy-noise model. The reported metrics include mean race time, standard deviation of race time, and feasibility percentage:
+\begin{equation}
+\boxed{F=\frac{N_{\mathrm{feasible}}}{N_{\mathrm{runs}}}\times100\%.}
+\end{equation}
+For 50 simulations, \(N_{\mathrm{runs}}=50\). This Monte Carlo evaluation provides a limited estimate of robustness to the implemented energy perturbation. It does not represent a comprehensive stochastic vehicle model or guarantee performance under all race conditions.
+
+%=====================================================================
+\section{Validation procedures}
+%=====================================================================
+
+The solver includes two separate validation procedures.
+
+\subsection{Segment-model holdout validation}
+
+The baseline segment model is fitted using laps 1--7 and evaluated against laps 8--14. The two model builds are
+\begin{equation}
+\boxed{A=\operatorname{buildModel}(\mathcal L=1\text{--}7)}
+\qquad\text{and}\qquad
+\boxed{B=\operatorname{buildModel}(\mathcal L=8\text{--}14).}
+\end{equation}
+The validation compares predicted baseline segment time and energy.
+
+\subsection{Aggregate time error}
+
+\begin{equation}
+\boxed{
+e_t=\frac{\sum_z t_z^{A}-\sum_z t_z^{B}}{\sum_z t_z^{B}}\times100\%.
+}
+\end{equation}
+
+\subsection{Aggregate energy error}
+
+\begin{equation}
+\boxed{
+e_E=\frac{\sum_z E_z^{A}-\sum_z E_z^{B}}{\sum_z E_z^{B}}\times100\%.
+}
+\end{equation}
+
+\subsection{Segment time MAPE}
+
+\begin{equation}
+\boxed{
+\mathrm{MAPE}_t=\frac{1}{Z}\sum_{z=1}^{Z}\left|\frac{t_z^{A}-t_z^{B}}{t_z^{B}}\right|\times100\%.
+}
+\end{equation}
+
+\subsection{Segment energy error}
+
+The segment energy error uses a denominator floor of \SI{5}{Wh}:
+\begin{equation}
+\boxed{
+\mathrm{MAPE}_E=\frac{1}{Z}\sum_{z=1}^{Z}\left|\frac{E_z^{A}-E_z^{B}}{\max(|E_z^{B}|,5)}\right|\times100\%.
+}
+\end{equation}
+The denominator floor prevents small energy values from generating disproportionately large percentage errors. These metrics assess consistency between the two sets of logged laps. They do not directly validate the simulated effect of lift duration or power caps.
+
+\subsection{Voltage holdout validation}
+
+The voltage model is fitted using samples from laps 11--13 and tested using laps 14--15. The samples are restricted to
+\[
+V_{\mathrm{bus}}>392.5\;\mathrm{V}
+\qquad\text{and}\qquad
+\soC<35\%.
+\]
+The model is evaluated using the voltage prediction residual:
+\begin{equation}
+\boxed{r_i=\hat V_i-V_i.}
+\end{equation}
+
+\subsection{Voltage RMSE}
+
+\begin{equation}
+\boxed{
+\mathrm{RMSE}=\sqrt{\frac1n\sum_{i=1}^{n}r_i^2}.
+}
+\end{equation}
+
+\subsection{Voltage bias}
+
+\begin{equation}
+\boxed{
+\mathrm{Bias}=\frac1n\sum_{i=1}^{n}r_i.
+}
+\end{equation}
+
+\subsection{Worst overprediction}
+
+\begin{equation}
+\boxed{r_{\max}=\max_i r_i.}
+\end{equation}
+Positive residuals represent voltage overprediction. Voltage overprediction is particularly relevant because it can cause the planning model to incorrectly classify a state as voltage-feasible.
+
+\subsection{High-current bias}
+
+The code also computes the mean residual for test samples satisfying \(I>100\;\mathrm{A}\). This provides an additional diagnostic of voltage prediction error under relatively high-current conditions.
+
+%=====================================================================
+\section{Voltage-margin sensitivity analysis}
+%=====================================================================
+
+The solver evaluates several planning voltage margins:
+\begin{equation}
+\boxed{m_V\in\{0,5,10,15\}\;\mathrm{V}.}
+\end{equation}
+The planning voltage threshold becomes
+\begin{equation}
+\boxed{\Vplan=392+m_V.}
+\end{equation}
+For each margin, the solver recomputes the DP and evaluates the resulting policy under nominal rollout conditions. The analysis examines the trade-off between:
+\begin{itemize}[nosep]
+    \item predicted race time;
+    \item energy consumption;
+    \item minimum terminal voltage;
+    \item policy feasibility.
+\end{itemize}
+Increasing the planning margin makes the voltage feasibility constraint more restrictive. The supplied code restores the global voltage-margin parameter to \SI{10}{V} after the sensitivity analysis.
+
+\end{document}
